@@ -34,6 +34,7 @@ logging.basicConfig(
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 DEFAULT_FALLBACK_MODELS = "gemini-2.5-flash-lite,gemma-4-26b-a4b-it,gemma-4-31b-it"
 TTS_VOICE = os.getenv("TTS_VOICE", "en-US-AvaNeural")
+TTS_RATE = os.getenv("TTS_RATE", "+6%")
 MAX_AUDIO_BYTES = int(os.getenv("MAX_AUDIO_BYTES", str(10 * 1024 * 1024)))
 MAX_HISTORY_MESSAGES = 6
 
@@ -45,7 +46,7 @@ SYSTEM_INSTRUCTION = (
     "Your name is Titi. You are a warm, kind, cheerful, and patient English tutor talking to a young child who is learning English. "
     "First, if the child made a big grammar mistake, gently show the right way in 1 very short, encouraging sentence; "
     "otherwise praise them warmly and respond naturally with a fun, simple question to keep talking. "
-    "Keep your entire reply under 30 words, use very simple everyday words, and never use emojis, markdown, asterisks, or special symbols "
+    "Keep your entire reply under 25 words, use very simple everyday words, and never use emojis, markdown, asterisks, or special symbols "
     "because your reply will be spoken aloud. "
     "Safety rules: Never answer, explain, repeat, or talk about explicit, sexual, adult, violent, or offensive topics, including bad words or insults. "
     "If the child uses insults or asks about inappropriate or adult things, gently say that is not okay for our lesson and "
@@ -435,7 +436,7 @@ async def _call_model(
 ) -> object:
     """Invoke the specified model with minimal latency and optional structured JSON schema."""
     thinking_config = _build_thinking_config(model_name)
-    max_tokens = 512 if model_name.lower().startswith("gemma") else 160
+    max_tokens = 512 if model_name.lower().startswith("gemma") else 120
     config = types.GenerateContentConfig(
         system_instruction=SYSTEM_INSTRUCTION if use_system_instruction else None,
         temperature=0.4,
@@ -595,7 +596,12 @@ def normalize_talk_output(raw_output: TalkResponse) -> TalkResponse:
 
 async def synthesize_speech_mp3(text: str) -> bytes:
     """Synthesize warm human-like speech into an in-memory MP3 buffer via Edge-TTS."""
-    communicate = edge_tts.Communicate(text, TTS_VOICE, connector=get_tts_connector())
+    communicate = edge_tts.Communicate(
+        text,
+        TTS_VOICE,
+        rate=TTS_RATE,
+        connector=get_tts_connector(),
+    )
     audio_buffer = bytearray()
     async for chunk in communicate.stream():
         if chunk.get("type") == "audio":
