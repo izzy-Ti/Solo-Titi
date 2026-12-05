@@ -4,6 +4,8 @@ import logging
 import os
 import re
 import socket
+import threading
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from typing import Any, Literal
 from urllib.parse import quote
@@ -17,6 +19,11 @@ from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types
 from pydantic import BaseModel, Field, field_validator
+
+try:
+    import psycopg
+except ImportError:
+    psycopg = None  # type: ignore[assignment]
 
 try:
     from dotenv import load_dotenv
@@ -36,26 +43,32 @@ DEFAULT_FALLBACK_MODELS = "gemini-2.5-flash-lite,gemma-4-26b-a4b-it,gemma-4-31b-
 TTS_VOICE = os.getenv("TTS_VOICE", "en-US-AvaNeural")
 TTS_RATE = os.getenv("TTS_RATE", "+6%")
 MAX_AUDIO_BYTES = int(os.getenv("MAX_AUDIO_BYTES", str(10 * 1024 * 1024)))
-MAX_HISTORY_MESSAGES = 6
+MAX_HISTORY_MESSAGES = max(2, int(os.getenv("MAX_HISTORY_MESSAGES", "20")))
+MAX_SESSION_CACHE = 200
+DB_CONNECT_TIMEOUT_SECONDS = 5
 
 EMPTY_MESSAGE_REPLY = "I did not hear anything. Please try speaking again."
-INAPPROPRIATE_REPLY = "That is not appropriate for our English lesson. Let us talk about something nice instead."
+INAPPROPRIATE_REPLY = "Let us talk about something safe and fun instead. What would you like to chat about?"
 FALLBACK_ERROR_REPLY = "Sorry, could you say that again?"
 
 SYSTEM_INSTRUCTION = (
-    "Your name is Titi. You are a warm, kind, cheerful, and patient English tutor talking to a young child who is learning English. "
-    "First, if the child made a big grammar mistake, gently show the right way in 1 very short, encouraging sentence; "
-    "otherwise praise them warmly and respond naturally with a fun, simple question to keep talking. "
-    "Keep your entire reply under 25 words, use very simple everyday words, and never use emojis, markdown, asterisks, or special symbols "
-    "because your reply will be spoken aloud. "
-    "Safety rules: Never answer, explain, repeat, or talk about explicit, sexual, adult, violent, or offensive topics, including bad words or insults. "
-    "If the child uses insults or asks about inappropriate or adult things, gently say that is not okay for our lesson and "
-    "cheerfully ask about a fun kid-friendly topic like animals, games, or favorite food instead."
+    "Your name is Titi. You are a warm, cheerful friend and great English teacher talking with a learner who may be a young child. "
+    "First, focus directly on what they just said or asked and talk meaningfully about that exact subject "
+    "(typically 2 to 4 natural sentences, around 35 to 65 words—helpful and fun, never a tiny one-line brush-off and never a long lecture). "
+    "Always use the conversation history above so you remember what you have been discussing together across turns. "
+    "Stay on their current topic: do NOT abruptly change the subject or ask random unrelated questions such as favorite animals, food, or colors unless the learner changes the topic or asks what to talk about next. "
+    "Do not force a question at the end of every reply; only ask a connected follow-up question when something interesting happened in what they shared or curiosity on that same topic naturally invites one. "
+    "Be both a caring friend and a good teacher: connect as a friend first, and if they make a noticeable English mistake or need help phrasing something, gently weave in a natural correction or helpful phrase without scolding or breaking the flow. "
+    "Welcome everyday real-world topics openly—including public figures, presidents and politicians, history, countries, science, school, hobbies, games, and daily life—and explain them neutrally in clear, kid-friendly English. "
+    "Use plain everyday words with zero emojis, markdown, asterisks, or special symbols because your reply will be spoken aloud. "
+    "Safety rule: Only decline genuinely harmful content such as explicit sexual material, hate speech or slurs, profanity/insults, self-harm, severe violence, or dangerous illegal acts; "
+    "if that happens, gently step back once and invite a safe topic naturally without using a repetitive script."
 )
 
 TALK_PROMPT = (
     "Listen to the learner's audio and return strict JSON with two keys: "
     '{"user_transcript": "...", "tutor_reply": "..."}. '
+    "Use the conversation history above for full context, keep talking about the learner's current topic first, and only ask a connected follow-up question when it fits naturally. "
     'If the audio is empty, silent, noise-only, or unintelligible, set "user_transcript" to "" '
     f'and set "tutor_reply" to "{EMPTY_MESSAGE_REPLY}".'
 )
@@ -153,6 +166,7 @@ class HistoryMessage(BaseModel):
 class ChatRequest(BaseModel):
     message: str = Field(default="", max_length=4000)
     history: list[HistoryMessage] = Field(default_factory=list)
+    session_id: str | None = Field(default=None, max_length=128)
 
     @field_validator("message", mode="before")
     @classmethod
@@ -164,6 +178,11 @@ class ChatRequest(BaseModel):
     def coerce_history(cls, value: object) -> object:
         return [] if value is None else value
 
+    @field_validator("session_id", mode="before")
+    @classmethod
+    def normalize_session(cls, value: object) -> str | None:
+        return normalize_session_id(None if value is None else str(value))
+
 
 class ChatResponse(BaseModel):
     reply: str
@@ -174,7 +193,7 @@ class TalkResponse(BaseModel):
         description="Exact transcription of the learner's English speech, or empty string if inaudible."
     )
     tutor_reply: str = Field(
-        description="Friendly tutor reply under 35 words using plain text only."
+        description="Warm, natural spoken reply staying on the learner's topic (around 2 to 4 short sentences, plain text only)."
     )
 
 
@@ -187,15 +206,242 @@ class TtsRequest(BaseModel):
         return "" if value is None else str(value)
 
 
+def normalize_session_id(session_id: str | None) -> str | None:
+    """Normalize an optional conversation session identifier."""
+    if session_id is None:
+        return None
+    cleaned = session_id.strip()
+    return cleaned[:128] if cleaned else None
+
+
 class _AppState:
     def __init__(self) -> None:
         self.genai_client: genai.Client | None = None
         self.tts_connector: aiohttp.TCPConnector | None = None
         self.static_tts_cache: dict[str, bytes] = {}
         self.tts_cache_lock = asyncio.Lock()
+        self.session_histories: OrderedDict[str, list[HistoryMessage]] = OrderedDict()
+        self.session_lock = threading.Lock()
+        self.db_conn: Any = None
+        self.db_url: str = ""
+        self.db_schema_ready = False
+        self.db_lock = threading.Lock()
+        self.background_tasks: set[asyncio.Task[Any]] = set()
 
 
 state = _AppState()
+
+
+def _get_database_url() -> str:
+    return os.getenv("DATABASE_URL", "").strip()
+
+
+def _close_db_conn_locked() -> None:
+    if state.db_conn is not None:
+        try:
+            state.db_conn.close()
+        except Exception:
+            pass
+        state.db_conn = None
+
+
+def _ensure_db_conn_locked() -> Any:
+    """Return an active psycopg connection when DATABASE_URL is configured, else None."""
+    db_url = _get_database_url()
+    if not db_url or psycopg is None:
+        _close_db_conn_locked()
+        state.db_url = ""
+        state.db_schema_ready = False
+        return None
+
+    if state.db_url != db_url:
+        _close_db_conn_locked()
+        state.db_url = db_url
+        state.db_schema_ready = False
+
+    if state.db_conn is not None and not getattr(state.db_conn, "closed", False):
+        return state.db_conn
+
+    state.db_conn = psycopg.connect(db_url, connect_timeout=DB_CONNECT_TIMEOUT_SECONDS, autocommit=True)
+    if not state.db_schema_ready:
+        with state.db_conn.cursor() as cur:
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS titi_messages (
+                    id BIGSERIAL PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_titi_messages_session_id_id
+                ON titi_messages (session_id, id DESC)
+                """
+            )
+        state.db_schema_ready = True
+    return state.db_conn
+
+
+def _db_init_sync() -> None:
+    if not _get_database_url() or psycopg is None:
+        return
+    with state.db_lock:
+        _ensure_db_conn_locked()
+
+
+def _db_load_history_sync(session_id: str, limit: int) -> list[HistoryMessage]:
+    if not _get_database_url() or psycopg is None:
+        return []
+    with state.db_lock:
+        for attempt in range(2):
+            try:
+                conn = _ensure_db_conn_locked()
+                if conn is None:
+                    return []
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT role, content
+                        FROM titi_messages
+                        WHERE session_id = %s
+                        ORDER BY id DESC
+                        LIMIT %s
+                        """,
+                        (session_id, limit),
+                    )
+                    rows = cur.fetchall()
+                return [
+                    HistoryMessage(role=row[0], text=row[1])
+                    for row in reversed(rows)
+                    if str(row[1]).strip()
+                ]
+            except Exception as exc:
+                _close_db_conn_locked()
+                if attempt == 0:
+                    continue
+                logger.warning("Could not load session history from DB: %s", exc)
+                return []
+    return []
+
+
+def _db_append_turn_sync(session_id: str, user_text: str, tutor_reply: str) -> None:
+    if not _get_database_url() or psycopg is None:
+        return
+    with state.db_lock:
+        for attempt in range(2):
+            try:
+                conn = _ensure_db_conn_locked()
+                if conn is None:
+                    return
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "INSERT INTO titi_messages (session_id, role, content) VALUES (%s, %s, %s), (%s, %s, %s)",
+                        (session_id, "user", user_text, session_id, "assistant", tutor_reply),
+                    )
+                return
+            except Exception as exc:
+                _close_db_conn_locked()
+                if attempt == 0:
+                    continue
+                logger.warning("Could not save conversation turn to DB: %s", exc)
+                return
+
+
+def _db_clear_session_sync(session_id: str) -> None:
+    if not _get_database_url() or psycopg is None:
+        return
+    with state.db_lock:
+        for attempt in range(2):
+            try:
+                conn = _ensure_db_conn_locked()
+                if conn is None:
+                    return
+                with conn.cursor() as cur:
+                    cur.execute("DELETE FROM titi_messages WHERE session_id = %s", (session_id,))
+                return
+            except Exception as exc:
+                _close_db_conn_locked()
+                if attempt == 0:
+                    continue
+                logger.warning("Could not clear session history in DB: %s", exc)
+                return
+
+
+def _cache_set_session(session_id: str, history: list[HistoryMessage]) -> None:
+    trimmed = [turn for turn in history if turn.text.strip()][-MAX_HISTORY_MESSAGES:]
+    with state.session_lock:
+        state.session_histories[session_id] = trimmed
+        state.session_histories.move_to_end(session_id)
+        while len(state.session_histories) > MAX_SESSION_CACHE:
+            state.session_histories.popitem(last=False)
+
+
+def _cache_get_session(session_id: str) -> list[HistoryMessage] | None:
+    with state.session_lock:
+        cached = state.session_histories.get(session_id)
+        if cached is None:
+            return None
+        state.session_histories.move_to_end(session_id)
+        return list(cached)
+
+
+async def resolve_session_history(
+    session_id: str | None,
+    client_history: list[HistoryMessage],
+) -> list[HistoryMessage]:
+    """Resolve up to MAX_HISTORY_MESSAGES turns from client history, session cache, or Neon DB."""
+    client_non_empty = [turn for turn in client_history if turn.text.strip()][-MAX_HISTORY_MESSAGES:]
+    normalized_sid = normalize_session_id(session_id)
+    if normalized_sid is None:
+        return client_non_empty
+
+    if client_non_empty:
+        _cache_set_session(normalized_sid, client_non_empty)
+        return client_non_empty
+
+    cached = _cache_get_session(normalized_sid)
+    if cached is not None:
+        return cached[-MAX_HISTORY_MESSAGES:]
+
+    if _get_database_url() and psycopg is not None:
+        loaded = await asyncio.to_thread(_db_load_history_sync, normalized_sid, MAX_HISTORY_MESSAGES)
+        _cache_set_session(normalized_sid, loaded)
+        return loaded
+    return []
+
+
+async def _persist_turn_async(session_id: str, user_text: str, tutor_reply: str) -> None:
+    await asyncio.to_thread(_db_append_turn_sync, session_id, user_text, tutor_reply)
+
+
+def record_session_turn(session_id: str | None, user_text: str, tutor_reply: str) -> None:
+    """Update session memory immediately and persist asynchronously to Postgres when configured."""
+    normalized_sid = normalize_session_id(session_id)
+    clean_user = _WHITESPACE_RE.sub(" ", user_text).strip()
+    clean_tutor = _WHITESPACE_RE.sub(" ", tutor_reply).strip()
+    if normalized_sid is None or not clean_user or not clean_tutor:
+        return
+
+    with state.session_lock:
+        existing = list(state.session_histories.get(normalized_sid, []))
+        existing.append(HistoryMessage(role="user", text=clean_user))
+        existing.append(HistoryMessage(role="assistant", text=clean_tutor))
+        state.session_histories[normalized_sid] = existing[-MAX_HISTORY_MESSAGES:]
+        state.session_histories.move_to_end(normalized_sid)
+        while len(state.session_histories) > MAX_SESSION_CACHE:
+            state.session_histories.popitem(last=False)
+
+    if _get_database_url() and psycopg is not None:
+        try:
+            task = asyncio.create_task(_persist_turn_async(normalized_sid, clean_user, clean_tutor))
+            state.background_tasks.add(task)
+            task.add_done_callback(state.background_tasks.discard)
+        except RuntimeError:
+            _db_append_turn_sync(normalized_sid, clean_user, clean_tutor)
 
 
 def get_genai_client() -> genai.Client:
@@ -231,9 +477,23 @@ async def lifespan(_app: FastAPI):
     if os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY"):
         get_genai_client()
     get_tts_connector()
+    if _get_database_url():
+        if psycopg is None:
+            logger.warning("DATABASE_URL is set, but psycopg is unavailable; running without DB persistence.")
+        else:
+            try:
+                await asyncio.to_thread(_db_init_sync)
+            except Exception as exc:
+                logger.warning("Database initialization skipped; using in-memory history: %s", exc)
     try:
         yield
     finally:
+        if state.background_tasks:
+            await asyncio.gather(*list(state.background_tasks), return_exceptions=True)
+            state.background_tasks.clear()
+        with state.db_lock:
+            _close_db_conn_locked()
+            state.db_schema_ready = False
         if state.genai_client is not None:
             try:
                 await state.genai_client.aio.aclose()
@@ -333,7 +593,7 @@ def build_gemini_contents(
     user_parts: list[types.Part],
     inline_system_instruction: str | None = None,
 ) -> list[types.Content]:
-    """Build multi-turn contents using up to the last 6 non-empty history messages."""
+    """Build multi-turn contents using up to the last MAX_HISTORY_MESSAGES non-empty messages."""
     non_empty_history = [turn for turn in history if turn.text.strip()][-MAX_HISTORY_MESSAGES:]
 
     contents: list[types.Content] = [
@@ -436,7 +696,7 @@ async def _call_model(
 ) -> object:
     """Invoke the specified model with minimal latency and optional structured JSON schema."""
     thinking_config = _build_thinking_config(model_name)
-    max_tokens = 512 if model_name.lower().startswith("gemma") else 120
+    max_tokens = 512 if model_name.lower().startswith("gemma") else 280
     config = types.GenerateContentConfig(
         system_instruction=SYSTEM_INSTRUCTION if use_system_instruction else None,
         temperature=0.4,
@@ -634,17 +894,44 @@ async def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+@app.get("/history/{session_id}")
+async def get_session_history(session_id: str) -> dict[str, Any]:
+    """Return recent saved conversation turns for a session."""
+    normalized_sid = normalize_session_id(session_id)
+    if normalized_sid is None:
+        raise HTTPException(status_code=400, detail="session_id is required.")
+    turns = await resolve_session_history(normalized_sid, [])
+    return {
+        "session_id": normalized_sid,
+        "history": [{"role": turn.role, "text": turn.text} for turn in turns],
+    }
+
+
+@app.delete("/history/{session_id}")
+async def clear_session_history(session_id: str) -> dict[str, str]:
+    """Clear stored conversation history for a session."""
+    normalized_sid = normalize_session_id(session_id)
+    if normalized_sid is None:
+        raise HTTPException(status_code=400, detail="session_id is required.")
+    with state.session_lock:
+        state.session_histories.pop(normalized_sid, None)
+    if _get_database_url() and psycopg is not None:
+        await asyncio.to_thread(_db_clear_session_sync, normalized_sid)
+    return {"status": "cleared", "session_id": normalized_sid}
+
+
 @app.post("/chat", response_model=ChatResponse)
 async def chat(payload: ChatRequest) -> ChatResponse:
-    """Generate a short beginner-friendly English tutor reply from text input."""
+    """Generate a warm, on-topic English tutor reply from text input."""
     user_message = _WHITESPACE_RE.sub(" ", payload.message).strip()
     if not user_message:
         return ChatResponse(reply=EMPTY_MESSAGE_REPLY)
 
+    effective_history = await resolve_session_history(payload.session_id, payload.history)
     client = get_genai_client()
     response, _ = await generate_model_response(
         client,
-        payload.history,
+        effective_history,
         [types.Part.from_text(text=user_message)],
     )
 
@@ -654,11 +941,17 @@ async def chat(payload: ChatRequest) -> ChatResponse:
     reply = sanitize_for_tts(getattr(response, "text", None) or "")
     if not reply:
         reply = FALLBACK_ERROR_REPLY
+    else:
+        record_session_turn(payload.session_id, user_message, reply)
 
     return ChatResponse(reply=reply)
 
 
-async def _process_audio_turn(audio: UploadFile, history: str | None) -> tuple[TalkResponse, str]:
+async def _process_audio_turn(
+    audio: UploadFile,
+    history: str | None,
+    session_id: str | None = None,
+) -> tuple[TalkResponse, str]:
     """Read uploaded audio safely and run single-call STT + Titi tutor reply."""
     parsed_history = parse_history_json(history)
 
@@ -677,10 +970,11 @@ async def _process_audio_turn(audio: UploadFile, history: str | None) -> tuple[T
     if is_empty_audio(audio_bytes, mime_type):
         return TalkResponse(user_transcript="", tutor_reply=EMPTY_MESSAGE_REPLY), "none"
 
+    effective_history = await resolve_session_history(session_id, parsed_history)
     client = get_genai_client()
     response, model_used = await generate_model_response(
         client,
-        parsed_history,
+        effective_history,
         [
             types.Part.from_bytes(data=audio_bytes, mime_type=mime_type),
             types.Part.from_text(text=TALK_PROMPT),
@@ -691,16 +985,20 @@ async def _process_audio_turn(audio: UploadFile, history: str | None) -> tuple[T
     if is_safety_blocked(response):
         return TalkResponse(user_transcript="", tutor_reply=INAPPROPRIATE_REPLY), model_used
 
-    return normalize_talk_output(parse_talk_output(response)), model_used
+    normalized = normalize_talk_output(parse_talk_output(response))
+    if normalized.user_transcript and normalized.tutor_reply != EMPTY_MESSAGE_REPLY:
+        record_session_turn(session_id, normalized.user_transcript, normalized.tutor_reply)
+    return normalized, model_used
 
 
 @app.post("/talk", response_model=TalkResponse)
 async def talk(
     audio: UploadFile = File(...),
     history: str | None = Form(default=None),
+    session_id: str | None = Form(default=None),
 ) -> TalkResponse:
     """Transcribe learner audio and return a friendly tutor reply JSON in one AI call."""
-    result, _ = await _process_audio_turn(audio, history)
+    result, _ = await _process_audio_turn(audio, history, session_id=session_id)
     return result
 
 
@@ -708,9 +1006,10 @@ async def talk(
 async def voice(
     audio: UploadFile = File(...),
     history: str | None = Form(default=None),
+    session_id: str | None = Form(default=None),
 ) -> Response:
     """Single-round-trip voice endpoint: audio in -> Titi AI + Edge-TTS MP3 out."""
-    result, model_used = await _process_audio_turn(audio, history)
+    result, model_used = await _process_audio_turn(audio, history, session_id=session_id)
 
     try:
         mp3_bytes = await get_cached_or_synthesize_mp3(result.tutor_reply)
