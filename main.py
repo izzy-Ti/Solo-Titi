@@ -7,14 +7,15 @@ import socket
 import threading
 from collections import OrderedDict
 from contextlib import asynccontextmanager
-from typing import Any, Literal
+from types import SimpleNamespace
+from typing import Any, AsyncIterator, Literal
 from urllib.parse import quote
 
 import aiohttp
 import edge_tts
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
+from fastapi.responses import Response, StreamingResponse
 from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types
@@ -67,10 +68,10 @@ SYSTEM_INSTRUCTION = (
 
 TALK_PROMPT = (
     "Listen to the learner's audio and return strict JSON with two keys: "
-    '{"user_transcript": "...", "tutor_reply": "..."}. '
+    '{"tutor_reply": "...", "user_transcript": "..."}. '
     "Use the conversation history above for full context, keep talking about the learner's current topic first, and only ask a connected follow-up question when it fits naturally. "
-    'If the audio is empty, silent, noise-only, or unintelligible, set "user_transcript" to "" '
-    f'and set "tutor_reply" to "{EMPTY_MESSAGE_REPLY}".'
+    'If the audio is empty, silent, noise-only, or unintelligible, set "tutor_reply" to '
+    f'"{EMPTY_MESSAGE_REPLY}" and set "user_transcript" to "".'
 )
 
 EXTENSION_MIME_MAP: dict[str, str] = {
@@ -189,11 +190,11 @@ class ChatResponse(BaseModel):
 
 
 class TalkResponse(BaseModel):
-    user_transcript: str = Field(
-        description="Exact transcription of the learner's English speech, or empty string if inaudible."
-    )
     tutor_reply: str = Field(
         description="Warm, natural spoken reply staying on the learner's topic (around 2 to 4 short sentences, plain text only)."
+    )
+    user_transcript: str = Field(
+        description="Exact transcription of the learner's English speech, or empty string if inaudible."
     )
 
 
@@ -468,8 +469,21 @@ def get_tts_connector() -> aiohttp.TCPConnector | None:
         or state.tts_connector.closed
         or getattr(state.tts_connector, "_loop", None) is not running_loop
     ):
-        state.tts_connector = aiohttp.TCPConnector(limit=10, family=socket.AF_INET)
+        state.tts_connector = aiohttp.TCPConnector(
+            limit=10,
+            family=socket.AF_INET,
+            ttl_dns_cache=300,
+            enable_cleanup_closed=True,
+        )
     return state.tts_connector
+
+
+async def _warmup_tts_in_background() -> None:
+    """Pre-warm Edge-TTS DNS/TLS session and cache static fallback audio without blocking boot."""
+    try:
+        await get_cached_or_synthesize_mp3(EMPTY_MESSAGE_REPLY)
+    except Exception as exc:
+        logger.debug("TTS warmup skipped: %s", exc)
 
 
 @asynccontextmanager
@@ -485,6 +499,9 @@ async def lifespan(_app: FastAPI):
                 await asyncio.to_thread(_db_init_sync)
             except Exception as exc:
                 logger.warning("Database initialization skipped; using in-memory history: %s", exc)
+    warmup_task = asyncio.create_task(_warmup_tts_in_background())
+    state.background_tasks.add(warmup_task)
+    warmup_task.add_done_callback(state.background_tasks.discard)
     try:
         yield
     finally:
@@ -687,6 +704,23 @@ def _build_thinking_config(model_name: str) -> types.ThinkingConfig | None:
     return None
 
 
+def _build_generate_config(
+    model_name: str,
+    use_system_instruction: bool,
+    response_schema: type[BaseModel] | None = None,
+) -> types.GenerateContentConfig:
+    thinking_config = _build_thinking_config(model_name)
+    max_tokens = 512 if model_name.lower().startswith("gemma") else 280
+    return types.GenerateContentConfig(
+        system_instruction=SYSTEM_INSTRUCTION if use_system_instruction else None,
+        temperature=0.4,
+        max_output_tokens=max_tokens,
+        thinking_config=thinking_config,
+        response_mime_type="application/json" if response_schema is not None else None,
+        response_schema=response_schema,
+    )
+
+
 async def _call_model(
     client: genai.Client,
     model_name: str,
@@ -695,17 +729,24 @@ async def _call_model(
     response_schema: type[BaseModel] | None = None,
 ) -> object:
     """Invoke the specified model with minimal latency and optional structured JSON schema."""
-    thinking_config = _build_thinking_config(model_name)
-    max_tokens = 512 if model_name.lower().startswith("gemma") else 280
-    config = types.GenerateContentConfig(
-        system_instruction=SYSTEM_INSTRUCTION if use_system_instruction else None,
-        temperature=0.4,
-        max_output_tokens=max_tokens,
-        thinking_config=thinking_config,
-        response_mime_type="application/json" if response_schema is not None else None,
-        response_schema=response_schema,
-    )
+    config = _build_generate_config(model_name, use_system_instruction, response_schema=response_schema)
     return await client.aio.models.generate_content(
+        model=model_name,
+        contents=contents,
+        config=config,
+    )
+
+
+async def _call_model_stream(
+    client: genai.Client,
+    model_name: str,
+    contents: list[types.Content],
+    use_system_instruction: bool,
+    response_schema: type[BaseModel] | None = None,
+) -> AsyncIterator[object]:
+    """Stream chunks from the specified model with minimal latency."""
+    config = _build_generate_config(model_name, use_system_instruction, response_schema=response_schema)
+    return await client.aio.models.generate_content_stream(
         model=model_name,
         contents=contents,
         config=config,
@@ -861,6 +902,10 @@ async def synthesize_speech_mp3(text: str) -> bytes:
         TTS_VOICE,
         rate=TTS_RATE,
         connector=get_tts_connector(),
+        connect_timeout=6,
+        receive_timeout=15,
+        max_retries=1,
+        retry_delay=0.1,
     )
     audio_buffer = bytearray()
     async for chunk in communicate.stream():
@@ -870,6 +915,110 @@ async def synthesize_speech_mp3(text: str) -> bytes:
     if not audio_buffer:
         raise HTTPException(status_code=502, detail="TTS engine returned empty audio.")
     return bytes(audio_buffer)
+
+
+_SENTENCE_ABBREV_RE = re.compile(r"(?:\b(?:mr|mrs|ms|dr|st|vs|u\.s|u\.k|e\.g|i\.e)|(?:\b[a-z]))\.$", re.I)
+_JSON_ESCAPE_MAP = {
+    '"': '"',
+    "\\": "\\",
+    "/": "/",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+}
+
+
+class _JsonStringFieldExtractor:
+    """Incrementally extracts and unescapes a string field from streamed JSON chunks."""
+
+    def __init__(self, field_name: str) -> None:
+        self._key_re = re.compile(rf'(?<!\\)"{re.escape(field_name)}"\s*:\s*"')
+        self.raw_chunks: list[str] = []
+        self._raw_buf = ""
+        self._field_started = False
+        self.value_done = False
+        self._scan_pos = 0
+        self._escape_pending = False
+        self._unicode_buf: str | None = None
+        self._decoded: list[str] = []
+
+    @property
+    def raw_full_text(self) -> str:
+        return "".join(self.raw_chunks)
+
+    @property
+    def current_value(self) -> str:
+        return "".join(self._decoded)
+
+    def feed(self, delta: str) -> str:
+        if not delta:
+            return self.current_value
+        self.raw_chunks.append(delta)
+        self._raw_buf += delta
+
+        if not self._field_started:
+            match = self._key_re.search(self._raw_buf)
+            if not match:
+                return ""
+            self._field_started = True
+            self._scan_pos = match.end()
+
+        while not self.value_done and self._scan_pos < len(self._raw_buf):
+            ch = self._raw_buf[self._scan_pos]
+            self._scan_pos += 1
+            if self._unicode_buf is not None:
+                self._unicode_buf += ch
+                if len(self._unicode_buf) == 4:
+                    try:
+                        self._decoded.append(chr(int(self._unicode_buf, 16)))
+                    except ValueError:
+                        pass
+                    self._unicode_buf = None
+            elif self._escape_pending:
+                self._escape_pending = False
+                if ch == "u":
+                    self._unicode_buf = ""
+                else:
+                    self._decoded.append(_JSON_ESCAPE_MAP.get(ch, ch))
+            elif ch == "\\":
+                self._escape_pending = True
+            elif ch == '"':
+                self.value_done = True
+            else:
+                self._decoded.append(ch)
+        return self.current_value
+
+
+def _find_first_sentence_split(text: str) -> int | None:
+    """Find a clean early split boundary so Sentence 1 can start synthesizing while Gemini streams."""
+    length = len(text)
+    if length < 24:
+        return None
+    if text.lstrip().lower().startswith("i did not hear anything"):
+        return None
+    for idx in range(20, length - 1):
+        ch = text[idx]
+        if ch in ".!?":
+            end_idx = idx + 1
+            if end_idx < length and text[end_idx] in "\"'":
+                end_idx += 1
+            if end_idx < length and text[end_idx].isspace():
+                prefix = text[: idx + 1]
+                if ch == "." and _SENTENCE_ABBREV_RE.search(prefix):
+                    continue
+                return end_idx
+    if length >= 140:
+        for idx in range(60, length - 1):
+            if text[idx] in ",;" and text[idx + 1].isspace():
+                return idx + 1
+    return None
+
+
+def _encode_stream_frame(frame_type: bytes, payload: bytes) -> bytes:
+    """Encode one [1B type][4B big-endian length][payload] frame for /voice/stream."""
+    return frame_type + len(payload).to_bytes(4, "big") + payload
 
 
 async def get_cached_or_synthesize_mp3(text: str) -> bytes:
@@ -947,14 +1096,8 @@ async def chat(payload: ChatRequest) -> ChatResponse:
     return ChatResponse(reply=reply)
 
 
-async def _process_audio_turn(
-    audio: UploadFile,
-    history: str | None,
-    session_id: str | None = None,
-) -> tuple[TalkResponse, str]:
-    """Read uploaded audio safely and run single-call STT + Titi tutor reply."""
-    parsed_history = parse_history_json(history)
-
+async def _read_validated_audio(audio: UploadFile) -> tuple[bytes, str]:
+    """Read uploaded audio up to MAX_AUDIO_BYTES and return (bytes, mime_type)."""
     try:
         audio_bytes = await audio.read(MAX_AUDIO_BYTES + 1)
     finally:
@@ -967,6 +1110,17 @@ async def _process_audio_turn(
         )
 
     mime_type = resolve_audio_mime_type(audio.filename, audio.content_type, audio_bytes)
+    return audio_bytes, mime_type
+
+
+async def _process_audio_turn(
+    audio: UploadFile,
+    history: str | None,
+    session_id: str | None = None,
+) -> tuple[TalkResponse, str]:
+    """Read uploaded audio safely and run single-call STT + Titi tutor reply."""
+    parsed_history = parse_history_json(history)
+    audio_bytes, mime_type = await _read_validated_audio(audio)
     if is_empty_audio(audio_bytes, mime_type):
         return TalkResponse(user_transcript="", tutor_reply=EMPTY_MESSAGE_REPLY), "none"
 
@@ -991,6 +1145,198 @@ async def _process_audio_turn(
     return normalized, model_used
 
 
+async def _open_model_stream(
+    client: genai.Client,
+    model_name: str,
+    history: list[HistoryMessage],
+    user_parts: list[types.Part],
+) -> AsyncIterator[object]:
+    contents = build_gemini_contents(history, user_parts)
+    try:
+        return await _call_model_stream(
+            client,
+            model_name,
+            contents,
+            use_system_instruction=True,
+            response_schema=TalkResponse,
+        )
+    except genai_errors.APIError as exc:
+        if not _should_retry_without_system_instruction(exc):
+            raise
+        logger.info("Retrying %s stream with inline system instruction fallback", model_name)
+        fallback_contents = build_gemini_contents(
+            history,
+            user_parts,
+            inline_system_instruction=SYSTEM_INSTRUCTION,
+        )
+        return await _call_model_stream(
+            client,
+            model_name,
+            fallback_contents,
+            use_system_instruction=False,
+            response_schema=TalkResponse,
+        )
+
+
+async def _stream_voice_frames(
+    audio_bytes: bytes,
+    mime_type: str,
+    effective_history: list[HistoryMessage],
+    session_id: str | None,
+) -> AsyncIterator[bytes]:
+    """Stream framed MP3 segments + metadata as soon as Titi's first sentence is ready."""
+    if is_empty_audio(audio_bytes, mime_type):
+        mp3_empty = await get_cached_or_synthesize_mp3(EMPTY_MESSAGE_REPLY)
+        yield _encode_stream_frame(b"A", mp3_empty)
+        meta = json.dumps(
+            {
+                "user_transcript": "",
+                "tutor_reply": EMPTY_MESSAGE_REPLY,
+                "model": "none",
+            }
+        ).encode("utf-8")
+        yield _encode_stream_frame(b"M", meta)
+        return
+
+    client = get_genai_client()
+    user_parts = [
+        types.Part.from_bytes(data=audio_bytes, mime_type=mime_type),
+        types.Part.from_text(text=TALK_PROMPT),
+    ]
+    model_chain = _get_model_chain()
+    last_api_error: genai_errors.APIError | None = None
+
+    for idx, model_name in enumerate(model_chain):
+        extractor = _JsonStringFieldExtractor("tutor_reply")
+        seg0_task: asyncio.Task[bytes] | None = None
+        seg0_emitted = False
+        sent_char_offset = 0
+        safety_blocked = False
+        chunk_task: asyncio.Task[object] | None = None
+
+        try:
+            stream = await _open_model_stream(client, model_name, effective_history, user_parts)
+            stream_iter = stream.__aiter__()
+
+            while True:
+                if chunk_task is None:
+                    chunk_task = asyncio.create_task(stream_iter.__anext__())
+
+                wait_set: set[asyncio.Task[Any]] = {chunk_task}
+                if seg0_task is not None and not seg0_emitted:
+                    wait_set.add(seg0_task)
+
+                done, _ = await asyncio.wait(wait_set, return_when=asyncio.FIRST_COMPLETED)
+
+                if seg0_task is not None and seg0_task in done and not seg0_emitted:
+                    seg0_bytes = await seg0_task
+                    seg0_emitted = True
+                    yield _encode_stream_frame(b"A", seg0_bytes)
+
+                if chunk_task in done:
+                    try:
+                        chunk = chunk_task.result()
+                    except StopAsyncIteration:
+                        chunk_task = None
+                        break
+                    chunk_task = None
+
+                    if is_safety_blocked(chunk):
+                        safety_blocked = True
+                        break
+
+                    delta = getattr(chunk, "text", None) or ""
+                    if delta:
+                        current_reply = extractor.feed(delta)
+                        if seg0_task is None:
+                            split_idx = _find_first_sentence_split(current_reply)
+                            if split_idx is not None:
+                                seg0_clean = sanitize_for_tts(current_reply[:split_idx])
+                                if seg0_clean:
+                                    sent_char_offset = split_idx
+                                    seg0_task = asyncio.create_task(get_cached_or_synthesize_mp3(seg0_clean))
+
+            if chunk_task is not None and not chunk_task.done():
+                chunk_task.cancel()
+
+            if safety_blocked and not seg0_emitted:
+                if seg0_task is not None and not seg0_task.done():
+                    seg0_task.cancel()
+                blocked_mp3 = await get_cached_or_synthesize_mp3(INAPPROPRIATE_REPLY)
+                yield _encode_stream_frame(b"A", blocked_mp3)
+                meta = json.dumps(
+                    {
+                        "user_transcript": "",
+                        "tutor_reply": INAPPROPRIATE_REPLY,
+                        "model": model_name,
+                    }
+                ).encode("utf-8")
+                yield _encode_stream_frame(b"M", meta)
+                return
+
+            normalized = normalize_talk_output(
+                parse_talk_output(SimpleNamespace(text=extractor.raw_full_text, parsed=None))
+            )
+
+            if seg0_task is not None:
+                if not seg0_emitted:
+                    seg0_bytes = await seg0_task
+                    seg0_emitted = True
+                    yield _encode_stream_frame(b"A", seg0_bytes)
+                raw_rest = extractor.current_value[sent_char_offset:]
+                rest_clean = sanitize_for_tts(raw_rest)
+                if rest_clean:
+                    rest_bytes = await get_cached_or_synthesize_mp3(rest_clean)
+                    yield _encode_stream_frame(b"A", rest_bytes)
+            else:
+                full_bytes = await get_cached_or_synthesize_mp3(normalized.tutor_reply)
+                yield _encode_stream_frame(b"A", full_bytes)
+
+            if normalized.user_transcript and normalized.tutor_reply != EMPTY_MESSAGE_REPLY:
+                record_session_turn(session_id, normalized.user_transcript, normalized.tutor_reply)
+
+            meta = json.dumps(
+                {
+                    "user_transcript": normalized.user_transcript,
+                    "tutor_reply": normalized.tutor_reply,
+                    "model": model_name,
+                }
+            ).encode("utf-8")
+            yield _encode_stream_frame(b"M", meta)
+            return
+
+        except genai_errors.APIError as exc:
+            last_api_error = exc
+            if chunk_task is not None and not chunk_task.done():
+                chunk_task.cancel()
+            if seg0_task is not None and not seg0_task.done():
+                seg0_task.cancel()
+            has_next = idx + 1 < len(model_chain)
+            if not seg0_emitted and has_next and _is_retryable_model_error(exc):
+                logger.warning(
+                    "Model stream %s returned %s (%s); trying fallback model",
+                    model_name,
+                    getattr(exc, "code", None),
+                    getattr(exc, "status", None),
+                )
+                continue
+            logger.exception("Model API error during /voice/stream on %s", model_name)
+            err_msg = _format_api_error_detail(exc)
+            yield _encode_stream_frame(b"E", err_msg.encode("utf-8"))
+            return
+        except Exception as exc:
+            if chunk_task is not None and not chunk_task.done():
+                chunk_task.cancel()
+            if seg0_task is not None and not seg0_task.done():
+                seg0_task.cancel()
+            logger.exception("Unexpected error during /voice/stream on %s", model_name)
+            yield _encode_stream_frame(b"E", str(exc or "Tutor service unavailable.").encode("utf-8"))
+            return
+
+    err_detail = _format_api_error_detail(last_api_error) if last_api_error else "Tutor service unavailable."
+    yield _encode_stream_frame(b"E", err_detail.encode("utf-8"))
+
+
 @app.post("/talk", response_model=TalkResponse)
 async def talk(
     audio: UploadFile = File(...),
@@ -1000,6 +1346,26 @@ async def talk(
     """Transcribe learner audio and return a friendly tutor reply JSON in one AI call."""
     result, _ = await _process_audio_turn(audio, history, session_id=session_id)
     return result
+
+
+@app.post("/voice/stream")
+async def voice_stream(
+    audio: UploadFile = File(...),
+    history: str | None = Form(default=None),
+    session_id: str | None = Form(default=None),
+) -> StreamingResponse:
+    """Low-latency streaming voice endpoint emitting sentence MP3 frames as soon as ready."""
+    parsed_history = parse_history_json(history)
+    audio_bytes, mime_type = await _read_validated_audio(audio)
+    effective_history = await resolve_session_history(session_id, parsed_history)
+    return StreamingResponse(
+        _stream_voice_frames(audio_bytes, mime_type, effective_history, session_id),
+        media_type="application/octet-stream",
+        headers={
+            "Cache-Control": "no-store",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @app.post("/voice")
