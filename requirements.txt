@@ -4,3 +4,4 @@ python-multipart
 google-genai
 pydantic
 edge-tts
+psycopg[binary]
