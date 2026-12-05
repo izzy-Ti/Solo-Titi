@@ -25,6 +25,7 @@ logging.basicConfig(
 )
 
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemma-4-26b-a4b-it")
+DEFAULT_FALLBACK_MODELS = "gemma-4-31b-it,gemma-3-27b-it,gemini-2.5-flash-lite"
 MAX_HISTORY_MESSAGES = 6
 
 EMPTY_MESSAGE_REPLY = "I did not hear anything. Please try speaking again."
@@ -223,22 +224,62 @@ def _should_retry_without_system_instruction(exc: genai_errors.APIError) -> bool
     return "developer instruction" in msg or "system instruction" in msg or "system_instruction" in msg
 
 
+def _get_model_chain() -> list[str]:
+    """Return ordered, deduplicated list starting with GEMINI_MODEL followed by free fallback models."""
+    raw_fallbacks = os.getenv("GEMINI_FALLBACK_MODELS", DEFAULT_FALLBACK_MODELS)
+    candidates = [GEMINI_MODEL, *(item.strip() for item in raw_fallbacks.split(","))]
+    seen: set[str] = set()
+    chain: list[str] = []
+    for model in candidates:
+        if model and model not in seen:
+            seen.add(model)
+            chain.append(model)
+    return chain
+
+
+def _is_retryable_model_error(exc: genai_errors.APIError) -> bool:
+    return getattr(exc, "code", None) in {404, 429, 500, 502, 503, 504}
+
+
 async def _call_model(
     client: genai.Client,
+    model_name: str,
     contents: list[types.Content],
     use_system_instruction: bool,
 ) -> object:
-    """Invoke the configured model with or without explicit system_instruction."""
+    """Invoke the specified model with or without explicit system_instruction."""
     config = types.GenerateContentConfig(
         system_instruction=SYSTEM_INSTRUCTION if use_system_instruction else None,
         temperature=0.4,
         max_output_tokens=512,
     )
     return await client.aio.models.generate_content(
-        model=GEMINI_MODEL,
+        model=model_name,
         contents=contents,
         config=config,
     )
+
+
+async def _call_single_model(
+    client: genai.Client,
+    model_name: str,
+    history: list[HistoryMessage],
+    user_message: str,
+) -> object:
+    """Call one model, falling back to inline instructions if developer instructions are rejected."""
+    contents = build_gemini_contents(history, user_message)
+    try:
+        return await _call_model(client, model_name, contents, use_system_instruction=True)
+    except genai_errors.APIError as exc:
+        if not _should_retry_without_system_instruction(exc):
+            raise
+        logger.info("Retrying %s with inline system instruction fallback", model_name)
+        fallback_contents = build_gemini_contents(
+            history,
+            user_message,
+            inline_system_instruction=SYSTEM_INSTRUCTION,
+        )
+        return await _call_model(client, model_name, fallback_contents, use_system_instruction=False)
 
 
 async def generate_tutor_response(
@@ -246,31 +287,34 @@ async def generate_tutor_response(
     history: list[HistoryMessage],
     user_message: str,
 ) -> object:
-    """Call Gemini/Gemma, falling back to inline instructions if developer instructions are rejected."""
-    contents = build_gemini_contents(history, user_message)
-    try:
-        return await _call_model(client, contents, use_system_instruction=True)
-    except genai_errors.APIError as exc:
-        if not _should_retry_without_system_instruction(exc):
-            logger.exception("Model API error during /chat")
-            raise HTTPException(status_code=502, detail=_format_api_error_detail(exc)) from exc
-        logger.info("Retrying %s with inline system instruction fallback", GEMINI_MODEL)
-        fallback_contents = build_gemini_contents(
-            history,
-            user_message,
-            inline_system_instruction=SYSTEM_INSTRUCTION,
-        )
+    """Call primary free model and automatically fall back across free alternatives on 503/429."""
+    model_chain = _get_model_chain()
+    last_api_error: genai_errors.APIError | None = None
+
+    for idx, model_name in enumerate(model_chain):
         try:
-            return await _call_model(client, fallback_contents, use_system_instruction=False)
-        except genai_errors.APIError as retry_exc:
-            logger.exception("Model API error during /chat fallback")
-            raise HTTPException(status_code=502, detail=_format_api_error_detail(retry_exc)) from retry_exc
-        except Exception as retry_exc:
-            logger.exception("Unexpected error during /chat fallback")
-            raise HTTPException(status_code=502, detail="Tutor service unavailable.") from retry_exc
-    except Exception as exc:
-        logger.exception("Unexpected error during /chat")
-        raise HTTPException(status_code=502, detail="Tutor service unavailable.") from exc
+            return await _call_single_model(client, model_name, history, user_message)
+        except genai_errors.APIError as exc:
+            last_api_error = exc
+            has_next = idx + 1 < len(model_chain)
+            if has_next and _is_retryable_model_error(exc):
+                logger.warning(
+                    "Model %s returned %s (%s); trying fallback model",
+                    model_name,
+                    getattr(exc, "code", None),
+                    getattr(exc, "status", None),
+                )
+                continue
+            logger.exception("Model API error during /chat on %s", model_name)
+            raise HTTPException(status_code=502, detail=_format_api_error_detail(exc)) from exc
+        except Exception as exc:
+            logger.exception("Unexpected error during /chat on %s", model_name)
+            raise HTTPException(status_code=502, detail="Tutor service unavailable.") from exc
+
+    raise HTTPException(
+        status_code=502,
+        detail=_format_api_error_detail(last_api_error) if last_api_error else "Tutor service unavailable.",
+    )
 
 
 def sanitize_for_tts(text: str) -> str:
