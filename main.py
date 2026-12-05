@@ -3,8 +3,10 @@ import json
 import logging
 import os
 import re
+import socket
 from contextlib import asynccontextmanager
 from typing import Any, Literal
+from urllib.parse import quote
 
 import aiohttp
 import edge_tts
@@ -40,17 +42,14 @@ INAPPROPRIATE_REPLY = "That is not appropriate for our English lesson. Let us ta
 FALLBACK_ERROR_REPLY = "Sorry, could you say that again?"
 
 SYSTEM_INSTRUCTION = (
-    "You are a friendly, patient English tutor for a beginner. "
-    "First, gently correct any major grammar mistake in 1 short sentence if needed, "
-    "then respond naturally to keep the conversation going. "
-    "Keep your entire reply under 35 words, use simple everyday vocabulary, "
-    "and do not use emojis, markdown, asterisks, or special symbols "
-    "because your text will be read aloud by a voice engine. "
-    "Safety rules: Never answer, explain, repeat, or engage with explicit, sexual, "
-    "adult, violent, or offensive content, including sexual terms, profanity, slurs, or insults. "
-    "If the user uses insults, bad language, or asks about sexual or inappropriate topics, "
-    "do not repeat those words; politely say it is not appropriate for the lesson and "
-    "suggest a safe everyday topic instead."
+    "Your name is Titi. You are a warm, kind, cheerful, and patient English tutor talking to a young child who is learning English. "
+    "First, if the child made a big grammar mistake, gently show the right way in 1 very short, encouraging sentence; "
+    "otherwise praise them warmly and respond naturally with a fun, simple question to keep talking. "
+    "Keep your entire reply under 30 words, use very simple everyday words, and never use emojis, markdown, asterisks, or special symbols "
+    "because your reply will be spoken aloud. "
+    "Safety rules: Never answer, explain, repeat, or talk about explicit, sexual, adult, violent, or offensive topics, including bad words or insults. "
+    "If the child uses insults or asks about inappropriate or adult things, gently say that is not okay for our lesson and "
+    "cheerfully ask about a fun kid-friendly topic like animals, games, or favorite food instead."
 )
 
 TALK_PROMPT = (
@@ -212,13 +211,17 @@ def get_genai_client() -> genai.Client:
 
 
 def get_tts_connector() -> aiohttp.TCPConnector | None:
-    """Return a reusable aiohttp connector inside an active event loop to speed up Edge-TTS."""
-    if state.tts_connector is None or state.tts_connector.closed:
-        try:
-            asyncio.get_running_loop()
-            state.tts_connector = aiohttp.TCPConnector(limit=10)
-        except RuntimeError:
-            return None
+    """Return a reusable IPv4 aiohttp connector bound to the active loop for Edge-TTS."""
+    try:
+        running_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    if (
+        state.tts_connector is None
+        or state.tts_connector.closed
+        or getattr(state.tts_connector, "_loop", None) is not running_loop
+    ):
+        state.tts_connector = aiohttp.TCPConnector(limit=10, family=socket.AF_INET)
     return state.tts_connector
 
 
@@ -256,6 +259,7 @@ app.add_middleware(
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-User-Transcript", "X-Tutor-Reply", "X-Model-Used"],
 )
 
 
@@ -412,6 +416,16 @@ def _is_retryable_model_error(exc: genai_errors.APIError) -> bool:
     return getattr(exc, "code", None) in {404, 429, 500, 502, 503, 504}
 
 
+def _build_thinking_config(model_name: str) -> types.ThinkingConfig | None:
+    """Disable or minimize reasoning latency on Gemini models without breaking Gemma models."""
+    lower = model_name.lower()
+    if lower.startswith("gemini-3"):
+        return types.ThinkingConfig(thinking_level=types.ThinkingLevel.MINIMAL)
+    if lower.startswith("gemini-2.5"):
+        return types.ThinkingConfig(thinking_budget=0)
+    return None
+
+
 async def _call_model(
     client: genai.Client,
     model_name: str,
@@ -419,11 +433,14 @@ async def _call_model(
     use_system_instruction: bool,
     response_schema: type[BaseModel] | None = None,
 ) -> object:
-    """Invoke the specified model with optional structured JSON schema."""
+    """Invoke the specified model with minimal latency and optional structured JSON schema."""
+    thinking_config = _build_thinking_config(model_name)
+    max_tokens = 512 if model_name.lower().startswith("gemma") else 160
     config = types.GenerateContentConfig(
         system_instruction=SYSTEM_INSTRUCTION if use_system_instruction else None,
         temperature=0.4,
-        max_output_tokens=512,
+        max_output_tokens=max_tokens,
+        thinking_config=thinking_config,
         response_mime_type="application/json" if response_schema is not None else None,
         response_schema=response_schema,
     )
@@ -474,20 +491,21 @@ async def generate_model_response(
     history: list[HistoryMessage],
     user_parts: list[types.Part],
     response_schema: type[BaseModel] | None = None,
-) -> object:
+) -> tuple[object, str]:
     """Call primary fast model and automatically fall back across free models on 503/429."""
     model_chain = _get_model_chain()
     last_api_error: genai_errors.APIError | None = None
 
     for idx, model_name in enumerate(model_chain):
         try:
-            return await _call_single_model(
+            response = await _call_single_model(
                 client,
                 model_name,
                 history,
                 user_parts,
                 response_schema=response_schema,
             )
+            return response, model_name
         except genai_errors.APIError as exc:
             last_api_error = exc
             has_next = idx + 1 < len(model_chain)
@@ -618,7 +636,7 @@ async def chat(payload: ChatRequest) -> ChatResponse:
         return ChatResponse(reply=EMPTY_MESSAGE_REPLY)
 
     client = get_genai_client()
-    response = await generate_model_response(
+    response, _ = await generate_model_response(
         client,
         payload.history,
         [types.Part.from_text(text=user_message)],
@@ -634,12 +652,8 @@ async def chat(payload: ChatRequest) -> ChatResponse:
     return ChatResponse(reply=reply)
 
 
-@app.post("/talk", response_model=TalkResponse)
-async def talk(
-    audio: UploadFile = File(...),
-    history: str | None = Form(default=None),
-) -> TalkResponse:
-    """Transcribe learner audio and return a friendly tutor reply in one AI call."""
+async def _process_audio_turn(audio: UploadFile, history: str | None) -> tuple[TalkResponse, str]:
+    """Read uploaded audio safely and run single-call STT + Titi tutor reply."""
     parsed_history = parse_history_json(history)
 
     try:
@@ -655,10 +669,10 @@ async def talk(
 
     mime_type = resolve_audio_mime_type(audio.filename, audio.content_type, audio_bytes)
     if is_empty_audio(audio_bytes, mime_type):
-        return TalkResponse(user_transcript="", tutor_reply=EMPTY_MESSAGE_REPLY)
+        return TalkResponse(user_transcript="", tutor_reply=EMPTY_MESSAGE_REPLY), "none"
 
     client = get_genai_client()
-    response = await generate_model_response(
+    response, model_used = await generate_model_response(
         client,
         parsed_history,
         [
@@ -669,9 +683,47 @@ async def talk(
     )
 
     if is_safety_blocked(response):
-        return TalkResponse(user_transcript="", tutor_reply=INAPPROPRIATE_REPLY)
+        return TalkResponse(user_transcript="", tutor_reply=INAPPROPRIATE_REPLY), model_used
 
-    return normalize_talk_output(parse_talk_output(response))
+    return normalize_talk_output(parse_talk_output(response)), model_used
+
+
+@app.post("/talk", response_model=TalkResponse)
+async def talk(
+    audio: UploadFile = File(...),
+    history: str | None = Form(default=None),
+) -> TalkResponse:
+    """Transcribe learner audio and return a friendly tutor reply JSON in one AI call."""
+    result, _ = await _process_audio_turn(audio, history)
+    return result
+
+
+@app.post("/voice")
+async def voice(
+    audio: UploadFile = File(...),
+    history: str | None = Form(default=None),
+) -> Response:
+    """Single-round-trip voice endpoint: audio in -> Titi AI + Edge-TTS MP3 out."""
+    result, model_used = await _process_audio_turn(audio, history)
+
+    try:
+        mp3_bytes = await get_cached_or_synthesize_mp3(result.tutor_reply)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Edge-TTS synthesis failed during /voice")
+        raise HTTPException(status_code=502, detail="Voice synthesis failed.") from exc
+
+    return Response(
+        content=mp3_bytes,
+        media_type="audio/mpeg",
+        headers={
+            "X-User-Transcript": quote(result.user_transcript, safe=""),
+            "X-Tutor-Reply": quote(result.tutor_reply, safe=""),
+            "X-Model-Used": model_used,
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 @app.post("/tts")
