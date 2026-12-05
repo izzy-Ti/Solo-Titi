@@ -1,11 +1,16 @@
+import asyncio
+import json
 import logging
 import os
 import re
 from contextlib import asynccontextmanager
-from typing import Literal
+from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException
+import aiohttp
+import edge_tts
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response
 from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types
@@ -24,8 +29,10 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
 
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemma-4-26b-a4b-it")
-DEFAULT_FALLBACK_MODELS = "gemma-4-31b-it,gemma-3-27b-it,gemini-2.5-flash-lite"
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+DEFAULT_FALLBACK_MODELS = "gemini-2.5-flash-lite,gemma-4-26b-a4b-it,gemma-4-31b-it"
+TTS_VOICE = os.getenv("TTS_VOICE", "en-US-AvaNeural")
+MAX_AUDIO_BYTES = int(os.getenv("MAX_AUDIO_BYTES", str(10 * 1024 * 1024)))
 MAX_HISTORY_MESSAGES = 6
 
 EMPTY_MESSAGE_REPLY = "I did not hear anything. Please try speaking again."
@@ -38,13 +45,72 @@ SYSTEM_INSTRUCTION = (
     "then respond naturally to keep the conversation going. "
     "Keep your entire reply under 35 words, use simple everyday vocabulary, "
     "and do not use emojis, markdown, asterisks, or special symbols "
-    "because your text will be read aloud by a phone TTS engine. "
+    "because your text will be read aloud by a voice engine. "
     "Safety rules: Never answer, explain, repeat, or engage with explicit, sexual, "
     "adult, violent, or offensive content, including sexual terms, profanity, slurs, or insults. "
     "If the user uses insults, bad language, or asks about sexual or inappropriate topics, "
     "do not repeat those words; politely say it is not appropriate for the lesson and "
     "suggest a safe everyday topic instead."
 )
+
+TALK_PROMPT = (
+    "Listen to the learner's audio and return strict JSON with two keys: "
+    '{"user_transcript": "...", "tutor_reply": "..."}. '
+    'If the audio is empty, silent, noise-only, or unintelligible, set "user_transcript" to "" '
+    f'and set "tutor_reply" to "{EMPTY_MESSAGE_REPLY}".'
+)
+
+EXTENSION_MIME_MAP: dict[str, str] = {
+    ".3gp": "video/3gpp",
+    ".3gpp": "video/3gpp",
+    ".m4a": "audio/m4a",
+    ".mp4": "audio/mp4",
+    ".wav": "audio/wav",
+    ".mp3": "audio/mp3",
+    ".aac": "audio/aac",
+    ".ogg": "audio/ogg",
+    ".opus": "audio/opus",
+    ".webm": "audio/webm",
+    ".flac": "audio/flac",
+}
+
+CONTENT_TYPE_ALIASES: dict[str, str] = {
+    "audio/3gpp": "video/3gpp",
+    "audio/3gp": "video/3gpp",
+    "video/3gpp": "video/3gpp",
+    "audio/x-m4a": "audio/m4a",
+    "audio/m4a": "audio/m4a",
+    "audio/mp4": "audio/mp4",
+    "video/mp4": "audio/mp4",
+    "audio/x-wav": "audio/wav",
+    "audio/wave": "audio/wav",
+    "audio/wav": "audio/wav",
+    "audio/mpeg": "audio/mpeg",
+    "audio/mp3": "audio/mp3",
+    "audio/x-aac": "audio/aac",
+    "audio/aac": "audio/aac",
+    "audio/ogg": "audio/ogg",
+    "audio/opus": "audio/opus",
+    "audio/webm": "audio/webm",
+    "audio/flac": "audio/flac",
+}
+
+INAUDIBLE_MARKERS = {
+    "",
+    "...",
+    "[inaudible]",
+    "(inaudible)",
+    "[silence]",
+    "(silence)",
+    "[no speech]",
+    "(no speech)",
+    "[unintelligible]",
+    "(unintelligible)",
+    "[music]",
+    "[noise]",
+    "<inaudible>",
+    "<silence>",
+}
 
 _MARKDOWN_STRIP_RE = re.compile(r"[*_`#~]+")
 _WHITESPACE_RE = re.compile(r"\s+")
@@ -59,8 +125,14 @@ _PUNCTUATION_TRANSLATION = str.maketrans(
         "\u2026": "...",
     }
 )
-# Strip emojis and non-ASCII symbols outside basic Latin + common Latin letters for clean phone TTS.
 _NON_TTS_CHAR_RE = re.compile(r"[^\x20-\x7E\u00C0-\u024F]")
+
+_SAFETY_FINISH_REASONS = {
+    types.FinishReason.SAFETY,
+    types.FinishReason.PROHIBITED_CONTENT,
+    types.FinishReason.BLOCKLIST,
+    types.FinishReason.MODEL_ARMOR,
+}
 
 
 class HistoryMessage(BaseModel):
@@ -97,9 +169,30 @@ class ChatResponse(BaseModel):
     reply: str
 
 
+class TalkResponse(BaseModel):
+    user_transcript: str = Field(
+        description="Exact transcription of the learner's English speech, or empty string if inaudible."
+    )
+    tutor_reply: str = Field(
+        description="Friendly tutor reply under 35 words using plain text only."
+    )
+
+
+class TtsRequest(BaseModel):
+    text: str = Field(default="", max_length=1000)
+
+    @field_validator("text", mode="before")
+    @classmethod
+    def coerce_text(cls, value: object) -> str:
+        return "" if value is None else str(value)
+
+
 class _AppState:
     def __init__(self) -> None:
         self.genai_client: genai.Client | None = None
+        self.tts_connector: aiohttp.TCPConnector | None = None
+        self.static_tts_cache: dict[str, bytes] = {}
+        self.tts_cache_lock = asyncio.Lock()
 
 
 state = _AppState()
@@ -118,10 +211,22 @@ def get_genai_client() -> genai.Client:
     return state.genai_client
 
 
+def get_tts_connector() -> aiohttp.TCPConnector | None:
+    """Return a reusable aiohttp connector inside an active event loop to speed up Edge-TTS."""
+    if state.tts_connector is None or state.tts_connector.closed:
+        try:
+            asyncio.get_running_loop()
+            state.tts_connector = aiohttp.TCPConnector(limit=10)
+        except RuntimeError:
+            return None
+    return state.tts_connector
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     if os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY"):
         get_genai_client()
+    get_tts_connector()
     try:
         yield
     finally:
@@ -131,11 +236,17 @@ async def lifespan(_app: FastAPI):
             except Exception:
                 logger.exception("Error closing Gemini async client")
             state.genai_client = None
+        if state.tts_connector is not None and not state.tts_connector.closed:
+            try:
+                await state.tts_connector.close()
+            except Exception:
+                logger.exception("Error closing TTS connector")
+            state.tts_connector = None
 
 
 app = FastAPI(
     title="English Voice Tutor Backend",
-    version="2.0.0",
+    version="3.0.0",
     lifespan=lifespan,
 )
 
@@ -148,12 +259,76 @@ app.add_middleware(
 )
 
 
+def resolve_audio_mime_type(
+    filename: str | None,
+    content_type: str | None,
+    audio_bytes: bytes,
+) -> str:
+    """Determine a Gemini-compatible MIME type from content type, extension, or magic bytes."""
+    normalized_ct = (content_type or "").split(";", 1)[0].strip().lower()
+    if normalized_ct in CONTENT_TYPE_ALIASES:
+        return CONTENT_TYPE_ALIASES[normalized_ct]
+
+    if filename:
+        _, ext = os.path.splitext(filename.lower())
+        if ext in EXTENSION_MIME_MAP:
+            return EXTENSION_MIME_MAP[ext]
+
+    if normalized_ct.startswith(("audio/", "video/")):
+        return normalized_ct
+
+    if len(audio_bytes) >= 12 and audio_bytes[:4] == b"RIFF" and audio_bytes[8:12] == b"WAVE":
+        return "audio/wav"
+    if len(audio_bytes) >= 12 and audio_bytes[4:8] == b"ftyp":
+        brand = audio_bytes[8:12].lower()
+        if brand.startswith(b"3gp"):
+            return "video/3gpp"
+        if brand.startswith(b"m4a"):
+            return "audio/m4a"
+        return "audio/mp4"
+    if audio_bytes.startswith(b"ID3") or (
+        len(audio_bytes) >= 2 and audio_bytes[0] == 0xFF and (audio_bytes[1] & 0xE0) == 0xE0
+    ):
+        return "audio/mp3"
+    if audio_bytes.startswith(b"OggS"):
+        return "audio/ogg"
+    if audio_bytes.startswith(b"fLaC"):
+        return "audio/flac"
+
+    return "audio/mp4"
+
+
+def is_empty_audio(audio_bytes: bytes, mime_type: str) -> bool:
+    """Detect zero-byte uploads and header-only WAV recordings with 0 PCM payload."""
+    if not audio_bytes:
+        return True
+    if mime_type == "audio/wav" and len(audio_bytes) >= 44 and audio_bytes[:4] == b"RIFF" and audio_bytes[8:12] == b"WAVE":
+        return len(audio_bytes[44:]) == 0
+    return False
+
+
+def parse_history_json(raw_history: str | None) -> list[HistoryMessage]:
+    """Parse optional JSON conversation history submitted via multipart form-data."""
+    if raw_history is None or not raw_history.strip():
+        return []
+    try:
+        parsed: Any = json.loads(raw_history)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON in 'history' field.") from exc
+    if not isinstance(parsed, list):
+        raise HTTPException(status_code=400, detail="'history' must be a JSON array.")
+    try:
+        return [HistoryMessage.model_validate(item) for item in parsed]
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid history turn item.") from exc
+
+
 def build_gemini_contents(
     history: list[HistoryMessage],
-    message: str,
+    user_parts: list[types.Part],
     inline_system_instruction: str | None = None,
 ) -> list[types.Content]:
-    """Build multi-turn Gemini contents using up to the last 6 non-empty history messages."""
+    """Build multi-turn contents using up to the last 6 non-empty history messages."""
     non_empty_history = [turn for turn in history if turn.text.strip()][-MAX_HISTORY_MESSAGES:]
 
     contents: list[types.Content] = [
@@ -163,21 +338,25 @@ def build_gemini_contents(
         )
         for turn in non_empty_history
     ]
-    contents.append(
-        types.Content(
-            role="user",
-            parts=[types.Part.from_text(text=message)],
-        )
-    )
+    contents.append(types.Content(role="user", parts=user_parts))
 
     if inline_system_instruction and contents:
-        first_text = contents[0].parts[0].text or ""
         prefix = f"Instructions: {inline_system_instruction}\n\n"
-        if contents[0].role == "user":
-            contents[0] = types.Content(
-                role="user",
-                parts=[types.Part.from_text(text=f"{prefix}{first_text}")],
-            )
+        if contents[0].role == "user" and contents[0].parts:
+            first_part = contents[0].parts[0]
+            if getattr(first_part, "text", None) is not None:
+                contents[0] = types.Content(
+                    role="user",
+                    parts=[
+                        types.Part.from_text(text=f"{prefix}{first_part.text}"),
+                        *contents[0].parts[1:],
+                    ],
+                )
+            else:
+                contents[0] = types.Content(
+                    role="user",
+                    parts=[types.Part.from_text(text=prefix.strip()), *contents[0].parts],
+                )
         else:
             contents.insert(
                 0,
@@ -187,14 +366,6 @@ def build_gemini_contents(
                 ),
             )
     return contents
-
-
-_SAFETY_FINISH_REASONS = {
-    types.FinishReason.SAFETY,
-    types.FinishReason.PROHIBITED_CONTENT,
-    types.FinishReason.BLOCKLIST,
-    types.FinishReason.MODEL_ARMOR,
-}
 
 
 def is_safety_blocked(response: object) -> bool:
@@ -246,12 +417,15 @@ async def _call_model(
     model_name: str,
     contents: list[types.Content],
     use_system_instruction: bool,
+    response_schema: type[BaseModel] | None = None,
 ) -> object:
-    """Invoke the specified model with or without explicit system_instruction."""
+    """Invoke the specified model with optional structured JSON schema."""
     config = types.GenerateContentConfig(
         system_instruction=SYSTEM_INSTRUCTION if use_system_instruction else None,
         temperature=0.4,
         max_output_tokens=512,
+        response_mime_type="application/json" if response_schema is not None else None,
+        response_schema=response_schema,
     )
     return await client.aio.models.generate_content(
         model=model_name,
@@ -264,36 +438,56 @@ async def _call_single_model(
     client: genai.Client,
     model_name: str,
     history: list[HistoryMessage],
-    user_message: str,
+    user_parts: list[types.Part],
+    response_schema: type[BaseModel] | None = None,
 ) -> object:
     """Call one model, falling back to inline instructions if developer instructions are rejected."""
-    contents = build_gemini_contents(history, user_message)
+    contents = build_gemini_contents(history, user_parts)
     try:
-        return await _call_model(client, model_name, contents, use_system_instruction=True)
+        return await _call_model(
+            client,
+            model_name,
+            contents,
+            use_system_instruction=True,
+            response_schema=response_schema,
+        )
     except genai_errors.APIError as exc:
         if not _should_retry_without_system_instruction(exc):
             raise
         logger.info("Retrying %s with inline system instruction fallback", model_name)
         fallback_contents = build_gemini_contents(
             history,
-            user_message,
+            user_parts,
             inline_system_instruction=SYSTEM_INSTRUCTION,
         )
-        return await _call_model(client, model_name, fallback_contents, use_system_instruction=False)
+        return await _call_model(
+            client,
+            model_name,
+            fallback_contents,
+            use_system_instruction=False,
+            response_schema=response_schema,
+        )
 
 
-async def generate_tutor_response(
+async def generate_model_response(
     client: genai.Client,
     history: list[HistoryMessage],
-    user_message: str,
+    user_parts: list[types.Part],
+    response_schema: type[BaseModel] | None = None,
 ) -> object:
-    """Call primary free model and automatically fall back across free alternatives on 503/429."""
+    """Call primary fast model and automatically fall back across free models on 503/429."""
     model_chain = _get_model_chain()
     last_api_error: genai_errors.APIError | None = None
 
     for idx, model_name in enumerate(model_chain):
         try:
-            return await _call_single_model(client, model_name, history, user_message)
+            return await _call_single_model(
+                client,
+                model_name,
+                history,
+                user_parts,
+                response_schema=response_schema,
+            )
         except genai_errors.APIError as exc:
             last_api_error = exc
             has_next = idx + 1 < len(model_chain)
@@ -305,10 +499,10 @@ async def generate_tutor_response(
                     getattr(exc, "status", None),
                 )
                 continue
-            logger.exception("Model API error during /chat on %s", model_name)
+            logger.exception("Model API error during request on %s", model_name)
             raise HTTPException(status_code=502, detail=_format_api_error_detail(exc)) from exc
         except Exception as exc:
-            logger.exception("Unexpected error during /chat on %s", model_name)
+            logger.exception("Unexpected error during request on %s", model_name)
             raise HTTPException(status_code=502, detail="Tutor service unavailable.") from exc
 
     raise HTTPException(
@@ -317,13 +511,96 @@ async def generate_tutor_response(
     )
 
 
+def _strip_code_fences(raw_text: str) -> str:
+    text = raw_text.strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    return text
+
+
+def parse_talk_output(response: object) -> TalkResponse:
+    """Extract structured TalkResponse from Gemini response safely."""
+    parsed = getattr(response, "parsed", None)
+    if isinstance(parsed, TalkResponse):
+        return parsed
+    if isinstance(parsed, dict):
+        return TalkResponse.model_validate(parsed)
+
+    raw_text = getattr(response, "text", None) or ""
+    cleaned_json = _strip_code_fences(raw_text)
+    if not cleaned_json:
+        return TalkResponse(user_transcript="", tutor_reply=EMPTY_MESSAGE_REPLY)
+
+    try:
+        return TalkResponse.model_validate_json(cleaned_json)
+    except Exception:
+        try:
+            data = json.loads(cleaned_json)
+            if isinstance(data, dict):
+                return TalkResponse(
+                    user_transcript=str(data.get("user_transcript", "")),
+                    tutor_reply=str(data.get("tutor_reply", "")) or EMPTY_MESSAGE_REPLY,
+                )
+        except Exception:
+            pass
+
+    logger.warning("Talk response returned non-JSON text; falling back safely.")
+    return TalkResponse(user_transcript="", tutor_reply=EMPTY_MESSAGE_REPLY)
+
+
 def sanitize_for_tts(text: str) -> str:
-    """Remove markdown, emojis, and special symbols so phone TTS reads naturally."""
+    """Remove markdown, emojis, and special symbols so neural TTS reads naturally."""
     cleaned = text.translate(_PUNCTUATION_TRANSLATION)
     cleaned = _MARKDOWN_STRIP_RE.sub("", cleaned)
     cleaned = _NON_TTS_CHAR_RE.sub("", cleaned)
     cleaned = _WHITESPACE_RE.sub(" ", cleaned).strip()
     return cleaned
+
+
+def normalize_talk_output(raw_output: TalkResponse) -> TalkResponse:
+    """Normalize transcripts and ensure empty/inaudible audio returns the friendly prompt."""
+    transcript = _WHITESPACE_RE.sub(" ", raw_output.user_transcript or "").strip()
+    if transcript.lower() in INAUDIBLE_MARKERS:
+        return TalkResponse(user_transcript="", tutor_reply=EMPTY_MESSAGE_REPLY)
+
+    reply = sanitize_for_tts(raw_output.tutor_reply or "")
+    if not reply:
+        return TalkResponse(user_transcript="", tutor_reply=EMPTY_MESSAGE_REPLY)
+
+    return TalkResponse(user_transcript=transcript, tutor_reply=reply)
+
+
+async def synthesize_speech_mp3(text: str) -> bytes:
+    """Synthesize warm human-like speech into an in-memory MP3 buffer via Edge-TTS."""
+    communicate = edge_tts.Communicate(text, TTS_VOICE, connector=get_tts_connector())
+    audio_buffer = bytearray()
+    async for chunk in communicate.stream():
+        if chunk.get("type") == "audio":
+            audio_buffer.extend(chunk["data"])
+
+    if not audio_buffer:
+        raise HTTPException(status_code=502, detail="TTS engine returned empty audio.")
+    return bytes(audio_buffer)
+
+
+async def get_cached_or_synthesize_mp3(text: str) -> bytes:
+    """Cache only fixed short fallback prompts in memory; synthesize normal replies directly."""
+    is_static = text in {EMPTY_MESSAGE_REPLY, INAPPROPRIATE_REPLY, FALLBACK_ERROR_REPLY}
+    if is_static and text in state.static_tts_cache:
+        return state.static_tts_cache[text]
+
+    if is_static:
+        async with state.tts_cache_lock:
+            if text not in state.static_tts_cache:
+                state.static_tts_cache[text] = await synthesize_speech_mp3(text)
+            return state.static_tts_cache[text]
+
+    return await synthesize_speech_mp3(text)
 
 
 @app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
@@ -335,19 +612,82 @@ async def health() -> dict[str, str]:
 
 @app.post("/chat", response_model=ChatResponse)
 async def chat(payload: ChatRequest) -> ChatResponse:
-    """Generate a short beginner-friendly English tutor reply from transcribed speech."""
+    """Generate a short beginner-friendly English tutor reply from text input."""
     user_message = _WHITESPACE_RE.sub(" ", payload.message).strip()
     if not user_message:
         return ChatResponse(reply=EMPTY_MESSAGE_REPLY)
 
     client = get_genai_client()
-    gemini_response = await generate_tutor_response(client, payload.history, user_message)
+    response = await generate_model_response(
+        client,
+        payload.history,
+        [types.Part.from_text(text=user_message)],
+    )
 
-    if is_safety_blocked(gemini_response):
+    if is_safety_blocked(response):
         return ChatResponse(reply=INAPPROPRIATE_REPLY)
 
-    reply = sanitize_for_tts(getattr(gemini_response, "text", None) or "")
+    reply = sanitize_for_tts(getattr(response, "text", None) or "")
     if not reply:
         reply = FALLBACK_ERROR_REPLY
 
     return ChatResponse(reply=reply)
+
+
+@app.post("/talk", response_model=TalkResponse)
+async def talk(
+    audio: UploadFile = File(...),
+    history: str | None = Form(default=None),
+) -> TalkResponse:
+    """Transcribe learner audio and return a friendly tutor reply in one AI call."""
+    parsed_history = parse_history_json(history)
+
+    try:
+        audio_bytes = await audio.read(MAX_AUDIO_BYTES + 1)
+    finally:
+        await audio.close()
+
+    if len(audio_bytes) > MAX_AUDIO_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Audio file exceeds maximum size of {MAX_AUDIO_BYTES // (1024 * 1024)} MB.",
+        )
+
+    mime_type = resolve_audio_mime_type(audio.filename, audio.content_type, audio_bytes)
+    if is_empty_audio(audio_bytes, mime_type):
+        return TalkResponse(user_transcript="", tutor_reply=EMPTY_MESSAGE_REPLY)
+
+    client = get_genai_client()
+    response = await generate_model_response(
+        client,
+        parsed_history,
+        [
+            types.Part.from_bytes(data=audio_bytes, mime_type=mime_type),
+            types.Part.from_text(text=TALK_PROMPT),
+        ],
+        response_schema=TalkResponse,
+    )
+
+    if is_safety_blocked(response):
+        return TalkResponse(user_transcript="", tutor_reply=INAPPROPRIATE_REPLY)
+
+    return normalize_talk_output(parse_talk_output(response))
+
+
+@app.post("/tts")
+async def tts(payload: TtsRequest) -> Response:
+    """Synthesize plain text into human-sounding MP3 audio via Edge-TTS."""
+    clean_text = sanitize_for_tts(payload.text) or EMPTY_MESSAGE_REPLY
+    try:
+        mp3_bytes = await get_cached_or_synthesize_mp3(clean_text)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Edge-TTS synthesis failed")
+        raise HTTPException(status_code=502, detail="Voice synthesis failed.") from exc
+
+    return Response(
+        content=mp3_bytes,
+        media_type="audio/mpeg",
+        headers={"Cache-Control": "no-store"},
+    )
