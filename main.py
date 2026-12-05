@@ -24,10 +24,11 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
 
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash-lite")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemma-4-26b-a4b-it")
 MAX_HISTORY_MESSAGES = 6
 
 EMPTY_MESSAGE_REPLY = "I did not hear anything. Please try speaking again."
+INAPPROPRIATE_REPLY = "That is not appropriate for our English lesson. Let us talk about something nice instead."
 FALLBACK_ERROR_REPLY = "Sorry, could you say that again?"
 
 SYSTEM_INSTRUCTION = (
@@ -36,7 +37,12 @@ SYSTEM_INSTRUCTION = (
     "then respond naturally to keep the conversation going. "
     "Keep your entire reply under 35 words, use simple everyday vocabulary, "
     "and do not use emojis, markdown, asterisks, or special symbols "
-    "because your text will be read aloud by a phone TTS engine."
+    "because your text will be read aloud by a phone TTS engine. "
+    "Safety rules: Never answer, explain, repeat, or engage with explicit, sexual, "
+    "adult, violent, or offensive content, including sexual terms, profanity, slurs, or insults. "
+    "If the user uses insults, bad language, or asks about sexual or inappropriate topics, "
+    "do not repeat those words; politely say it is not appropriate for the lesson and "
+    "suggest a safe everyday topic instead."
 )
 
 _MARKDOWN_STRIP_RE = re.compile(r"[*_`#~]+")
@@ -144,6 +150,7 @@ app.add_middleware(
 def build_gemini_contents(
     history: list[HistoryMessage],
     message: str,
+    inline_system_instruction: str | None = None,
 ) -> list[types.Content]:
     """Build multi-turn Gemini contents using up to the last 6 non-empty history messages."""
     non_empty_history = [turn for turn in history if turn.text.strip()][-MAX_HISTORY_MESSAGES:]
@@ -161,7 +168,109 @@ def build_gemini_contents(
             parts=[types.Part.from_text(text=message)],
         )
     )
+
+    if inline_system_instruction and contents:
+        first_text = contents[0].parts[0].text or ""
+        prefix = f"Instructions: {inline_system_instruction}\n\n"
+        if contents[0].role == "user":
+            contents[0] = types.Content(
+                role="user",
+                parts=[types.Part.from_text(text=f"{prefix}{first_text}")],
+            )
+        else:
+            contents.insert(
+                0,
+                types.Content(
+                    role="user",
+                    parts=[types.Part.from_text(text=prefix.strip())],
+                ),
+            )
     return contents
+
+
+_SAFETY_FINISH_REASONS = {
+    types.FinishReason.SAFETY,
+    types.FinishReason.PROHIBITED_CONTENT,
+    types.FinishReason.BLOCKLIST,
+    types.FinishReason.MODEL_ARMOR,
+}
+
+
+def is_safety_blocked(response: object) -> bool:
+    """Return True if the upstream model/API blocked the prompt or candidate for safety."""
+    prompt_feedback = getattr(response, "prompt_feedback", None)
+    if prompt_feedback is not None and getattr(prompt_feedback, "block_reason", None):
+        return True
+
+    candidates = getattr(response, "candidates", None) or []
+    if candidates:
+        finish_reason = getattr(candidates[0], "finish_reason", None)
+        if finish_reason in _SAFETY_FINISH_REASONS:
+            return True
+    return False
+
+
+def _format_api_error_detail(exc: genai_errors.APIError) -> str:
+    code = getattr(exc, "code", None)
+    reason = getattr(exc, "message", None) or getattr(exc, "status", None) or "request failed"
+    return f"AI error ({code}): {reason}" if code else f"AI error: {reason}"
+
+
+def _should_retry_without_system_instruction(exc: genai_errors.APIError) -> bool:
+    if getattr(exc, "code", None) != 400:
+        return False
+    msg = f"{getattr(exc, 'message', '')} {exc}".lower()
+    return "developer instruction" in msg or "system instruction" in msg or "system_instruction" in msg
+
+
+async def _call_model(
+    client: genai.Client,
+    contents: list[types.Content],
+    use_system_instruction: bool,
+) -> object:
+    """Invoke the configured model with or without explicit system_instruction."""
+    config = types.GenerateContentConfig(
+        system_instruction=SYSTEM_INSTRUCTION if use_system_instruction else None,
+        temperature=0.4,
+        max_output_tokens=512,
+    )
+    return await client.aio.models.generate_content(
+        model=GEMINI_MODEL,
+        contents=contents,
+        config=config,
+    )
+
+
+async def generate_tutor_response(
+    client: genai.Client,
+    history: list[HistoryMessage],
+    user_message: str,
+) -> object:
+    """Call Gemini/Gemma, falling back to inline instructions if developer instructions are rejected."""
+    contents = build_gemini_contents(history, user_message)
+    try:
+        return await _call_model(client, contents, use_system_instruction=True)
+    except genai_errors.APIError as exc:
+        if not _should_retry_without_system_instruction(exc):
+            logger.exception("Model API error during /chat")
+            raise HTTPException(status_code=502, detail=_format_api_error_detail(exc)) from exc
+        logger.info("Retrying %s with inline system instruction fallback", GEMINI_MODEL)
+        fallback_contents = build_gemini_contents(
+            history,
+            user_message,
+            inline_system_instruction=SYSTEM_INSTRUCTION,
+        )
+        try:
+            return await _call_model(client, fallback_contents, use_system_instruction=False)
+        except genai_errors.APIError as retry_exc:
+            logger.exception("Model API error during /chat fallback")
+            raise HTTPException(status_code=502, detail=_format_api_error_detail(retry_exc)) from retry_exc
+        except Exception as retry_exc:
+            logger.exception("Unexpected error during /chat fallback")
+            raise HTTPException(status_code=502, detail="Tutor service unavailable.") from retry_exc
+    except Exception as exc:
+        logger.exception("Unexpected error during /chat")
+        raise HTTPException(status_code=502, detail="Tutor service unavailable.") from exc
 
 
 def sanitize_for_tts(text: str) -> str:
@@ -188,24 +297,10 @@ async def chat(payload: ChatRequest) -> ChatResponse:
         return ChatResponse(reply=EMPTY_MESSAGE_REPLY)
 
     client = get_genai_client()
-    contents = build_gemini_contents(payload.history, user_message)
+    gemini_response = await generate_tutor_response(client, payload.history, user_message)
 
-    try:
-        gemini_response = await client.aio.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=contents,
-            config=types.GenerateContentConfig(
-                system_instruction=SYSTEM_INSTRUCTION,
-                temperature=0.4,
-                max_output_tokens=120,
-            ),
-        )
-    except genai_errors.APIError as exc:
-        logger.exception("Gemini API error during /chat")
-        raise HTTPException(status_code=502, detail="Tutor service request failed.") from exc
-    except Exception as exc:
-        logger.exception("Unexpected error during /chat")
-        raise HTTPException(status_code=502, detail="Tutor service unavailable.") from exc
+    if is_safety_blocked(gemini_response):
+        return ChatResponse(reply=INAPPROPRIATE_REPLY)
 
     reply = sanitize_for_tts(getattr(gemini_response, "text", None) or "")
     if not reply:
